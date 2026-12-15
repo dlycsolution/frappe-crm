@@ -250,6 +250,39 @@ class TestOrgHierarchy(FrappeTestCase):
 			self.assertFalse(has_lead_permission(lead, "read", "outsider@hier.test"))
 			self.assertTrue(get_lead_permission_query_conditions("outsider@hier.test"))
 
+	def test_without_the_hook_rules_are_unchanged(self):
+		# Sites whose apps do not declare the hook get exactly the condition
+		# they got before it existed (now in brackets) and the same answers.
+		lead = make_lead("rep1@hier.test")
+		assign_todo("CRM Lead", lead.name, "outsider@hier.test")
+		with skip_org_hierarchy():
+			Lead = frappe.qb.DocType("CRM Lead")
+			Todo = frappe.qb.DocType("ToDo").as_("_todo")
+			before = (Lead.lead_owner == "outsider@hier.test") | Lead.name.isin(
+				frappe.qb.from_(Todo)
+				.select(Todo.reference_name)
+				.where(
+					(Todo.reference_type == "CRM Lead")
+					& (Todo.status != "Cancelled")
+					& (Todo.allocated_to == "outsider@hier.test")
+				)
+			)
+			before_sql = before.get_sql(with_namespace=True, quote_char="`", secondary_quote_char="'")
+			self.assertEqual(get_lead_permission_query_conditions("outsider@hier.test"), f"({before_sql})")
+			self.assertEqual(get_lead_permission_query_conditions("Administrator"), "")
+
+			self.assertIs(has_lead_permission(lead, "read", "rep1@hier.test"), True)
+			self.assertIs(has_lead_permission(lead, "read", "manager@hier.test"), True)
+			self.assertIs(has_lead_permission(lead, "read", "outsider@hier.test"), True)
+			self.assertIs(has_lead_permission(lead, "read", "rep2@hier.test"), False)
+
+			frappe.set_user("rep2@hier.test")
+			try:
+				names = frappe.get_list("CRM Lead", filters={"name": lead.name}, pluck="name")
+			finally:
+				frappe.set_user("Administrator")
+			self.assertEqual(names, [])
+
 	def test_opted_out_doctype_has_no_condition(self):
 		with skip_org_hierarchy("CRM Lead"):
 			self.assertEqual(get_lead_permission_query_conditions("outsider@hier.test"), "")

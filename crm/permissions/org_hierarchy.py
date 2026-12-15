@@ -26,7 +26,8 @@ def hierarchy_enabled() -> bool:
 
 def org_hierarchy_skipped(doctype: str) -> bool:
 	"""Whether an installed app has opted `doctype` out of these rules."""
-	return doctype in (frappe.get_hooks(SKIP_HOOK) or [])
+	skipped = set(frappe.get_hooks(SKIP_HOOK) or [])
+	return doctype in skipped
 
 
 def _permission_query_conditions(user: str | None, doctype: str):
