@@ -1,15 +1,21 @@
 # Copyright (c) 2026, Frappe Technologies Pvt. Ltd. and contributors
 # For license information, please see license.txt
 
+from contextlib import contextmanager
+from unittest.mock import patch
+
 import frappe
 from frappe.utils.nestedset import rebuild_tree
 
 from crm.api.activities import get_activities
 from crm.permissions.org_hierarchy import (
+	SKIP_HOOK,
+	get_deal_permission_query_conditions,
 	get_lead_permission_query_conditions,
 	has_deal_permission,
 	has_lead_permission,
 	hierarchy_enabled,
+	org_hierarchy_skipped,
 )
 from crm.tests import CRMTestCase as FrappeTestCase
 
@@ -209,6 +215,116 @@ class TestOrgHierarchy(FrappeTestCase):
 		finally:
 			settings.enable_sales_hierarchy = 1
 			settings.save(ignore_permissions=True)
+
+	# ------------------------------------------------------------------
+	# Combining with other apps' conditions
+	# ------------------------------------------------------------------
+
+	def test_query_conditions_are_bracketed(self):
+		for user in ("rep1@hier.test", "manager@hier.test"):
+			cond = get_lead_permission_query_conditions(user)
+			self.assertTrue(cond.startswith("(") and cond.endswith(")"), cond)
+			self.assertTrue(get_deal_permission_query_conditions(user).startswith("("))
+
+	def test_another_apps_condition_applies_to_the_whole_condition(self):
+		# Frappe joins every app's condition with a bare " and ". Unbracketed,
+		# "owner = me or assigned to me" and another app's condition became
+		# "owner = me or (assigned to me and theirs)", so a lead the user owns
+		# escaped the other app's condition altogether.
+		lead = make_lead("rep1@hier.test")
+		ours = get_lead_permission_query_conditions("rep1@hier.test")
+		theirs = "`tabCRM Lead`.`first_name` = 'Nobody'"
+		rows = frappe.db.sql(
+			f"select name from `tabCRM Lead` where {ours} and {theirs} and name = %s", lead.name
+		)
+		self.assertFalse(rows)
+
+	# ------------------------------------------------------------------
+	# Opting a doctype out (crm_skip_org_hierarchy hook)
+	# ------------------------------------------------------------------
+
+	def test_no_opt_out_by_default(self):
+		with skip_org_hierarchy():
+			self.assertFalse(org_hierarchy_skipped("CRM Lead"))
+			lead = make_lead("rep1@hier.test")
+			self.assertFalse(has_lead_permission(lead, "read", "outsider@hier.test"))
+			self.assertTrue(get_lead_permission_query_conditions("outsider@hier.test"))
+
+	def test_without_the_hook_rules_are_unchanged(self):
+		# Sites whose apps do not declare the hook get exactly the condition
+		# they got before it existed (now in brackets) and the same answers.
+		lead = make_lead("rep1@hier.test")
+		assign_todo("CRM Lead", lead.name, "outsider@hier.test")
+		with skip_org_hierarchy():
+			Lead = frappe.qb.DocType("CRM Lead")
+			Todo = frappe.qb.DocType("ToDo").as_("_todo")
+			before = (Lead.lead_owner == "outsider@hier.test") | Lead.name.isin(
+				frappe.qb.from_(Todo)
+				.select(Todo.reference_name)
+				.where(
+					(Todo.reference_type == "CRM Lead")
+					& (Todo.status != "Cancelled")
+					& (Todo.allocated_to == "outsider@hier.test")
+				)
+			)
+			before_sql = before.get_sql(with_namespace=True, quote_char="`", secondary_quote_char="'")
+			self.assertEqual(get_lead_permission_query_conditions("outsider@hier.test"), f"({before_sql})")
+			self.assertEqual(get_lead_permission_query_conditions("Administrator"), "")
+
+			self.assertIs(has_lead_permission(lead, "read", "rep1@hier.test"), True)
+			self.assertIs(has_lead_permission(lead, "read", "manager@hier.test"), True)
+			self.assertIs(has_lead_permission(lead, "read", "outsider@hier.test"), True)
+			self.assertIs(has_lead_permission(lead, "read", "rep2@hier.test"), False)
+
+			frappe.set_user("rep2@hier.test")
+			try:
+				names = frappe.get_list("CRM Lead", filters={"name": lead.name}, pluck="name")
+			finally:
+				frappe.set_user("Administrator")
+			self.assertEqual(names, [])
+
+	def test_opted_out_doctype_has_no_condition(self):
+		with skip_org_hierarchy("CRM Lead"):
+			self.assertEqual(get_lead_permission_query_conditions("outsider@hier.test"), "")
+			self.assertEqual(get_lead_permission_query_conditions("rep1@hier.test"), "")
+
+	def test_opted_out_doctype_is_allowed_not_vetoed(self):
+		lead = make_lead("rep1@hier.test")
+		with skip_org_hierarchy("CRM Lead"):
+			# True, not None: Frappe takes a falsy has_permission answer as a denial.
+			self.assertIs(has_lead_permission(lead, "read", "outsider@hier.test"), True)
+			self.assertIs(has_lead_permission(lead, "write", "rep2@hier.test"), True)
+
+	def test_opted_out_doctype_is_listed_for_everyone(self):
+		lead = make_lead("rep1@hier.test")
+		with skip_org_hierarchy("CRM Lead"):
+			frappe.set_user("outsider@hier.test")
+			try:
+				names = frappe.get_list("CRM Lead", filters={"name": lead.name}, pluck="name")
+			finally:
+				frappe.set_user("Administrator")
+		self.assertEqual(names, [lead.name])
+
+	def test_opt_out_is_per_doctype(self):
+		deal = make_deal("rep2@hier.test")
+		with skip_org_hierarchy("CRM Lead"):
+			self.assertFalse(has_deal_permission(deal, "read", "rep1@hier.test"))
+			self.assertTrue(get_deal_permission_query_conditions("rep1@hier.test"))
+
+
+@contextmanager
+def skip_org_hierarchy(*doctypes):
+	"""As if an installed app declared `crm_skip_org_hierarchy = [*doctypes]`
+	(or, with none given, as if no app declared it)."""
+	real_get_hooks = frappe.get_hooks
+
+	def get_hooks(hook=None, *args, **kwargs):
+		if hook == SKIP_HOOK:
+			return list(doctypes)
+		return real_get_hooks(hook, *args, **kwargs)
+
+	with patch.object(frappe, "get_hooks", get_hooks):
+		yield
 
 
 def delete_test_documents():

@@ -44,3 +44,11 @@ runs:
           with:
               path: ~/apt-cache
               key: ${{ steps.key.outputs.key }}
+
+        # The runner's MariaDB client now insists on TLS ("SSL is required, but
+        # the server does not support it"), which the mariadb service containers
+        # don't offer. CI only ever talks to its own local container.
+        - name: Let the MariaDB client connect without TLS
+          if: contains(inputs.packages, 'mariadb-client')
+          shell: bash
+          run: printf '[client]\nskip-ssl\n' >> ~/.my.cnf

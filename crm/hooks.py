@@ -153,6 +153,15 @@ has_permission = {
 	"CRM Enrichment Run": "crm.domain_enrichment.doctype.crm_enrichment_run.crm_enrichment_run.has_permission",
 }
 
+# An app with its own record-level rules for CRM Lead or CRM Deal can opt the
+# doctype out of the sales-hierarchy rules above (crm.permissions.org_hierarchy)
+# by declaring, in its own hooks.py:
+#
+# crm_skip_org_hierarchy = ["CRM Lead", "CRM Deal"]
+#
+# Frappe ANDs every app's query conditions and lets any app's has_permission
+# deny, so otherwise those rules would always narrow the app's own.
+
 # Automation Engine
 # ---------------
 # CRM relationships, actions and events available to Automation Flows

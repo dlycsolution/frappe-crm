@@ -10,11 +10,30 @@ _OWNER_FIELD = {
 }
 
 
+#: An app that brings its own record-level rules for a doctype lists it in its
+#: hooks.py, e.g. `crm_skip_org_hierarchy = ["CRM Lead", "CRM Deal"]`, and these
+#: rules then stand aside for that doctype: no query condition and no veto.
+#: Frappe ANDs every app's `permission_query_conditions` and lets any app's
+#: `has_permission` deny, so without this an app's own rules can only ever
+#: narrow what this module already allows. Sites whose apps do not declare the
+#: hook keep the behaviour below unchanged.
+SKIP_HOOK = "crm_skip_org_hierarchy"
+
+
 def hierarchy_enabled() -> bool:
 	return bool(frappe.db.get_single_value("FCRM Settings", "enable_sales_hierarchy"))
 
 
+def org_hierarchy_skipped(doctype: str) -> bool:
+	"""Whether an installed app has opted `doctype` out of these rules."""
+	skipped = set(frappe.get_hooks(SKIP_HOOK) or [])
+	return doctype in skipped
+
+
 def _permission_query_conditions(user: str | None, doctype: str):
+	if org_hierarchy_skipped(doctype):
+		return ""
+
 	if not user:
 		user = frappe.session.user
 
@@ -60,17 +79,33 @@ def _permission_query_conditions(user: str | None, doctype: str):
 	return q1 | q2
 
 
+def _condition_sql(cond) -> str:
+	"""The condition as SQL, in brackets.
+
+	Frappe joins every app's condition for a doctype with a bare " and ". Ours
+	is an OR ("owner is me or assigned to me"); unbracketed, the next app's
+	condition would bind to its second half only: "A or (B and theirs)".
+	"""
+	if not cond:
+		return ""
+	return "({})".format(cond.get_sql(with_namespace=True, quote_char="`", secondary_quote_char="'"))
+
+
 def get_lead_permission_query_conditions(user=None):
-	cond = _permission_query_conditions(user, "CRM Lead")
-	return cond.get_sql(with_namespace=True, quote_char="`", secondary_quote_char="'") if cond else ""
+	return _condition_sql(_permission_query_conditions(user, "CRM Lead"))
 
 
 def get_deal_permission_query_conditions(user=None):
-	cond = _permission_query_conditions(user, "CRM Deal")
-	return cond.get_sql(with_namespace=True, quote_char="`", secondary_quote_char="'") if cond else ""
+	return _condition_sql(_permission_query_conditions(user, "CRM Deal"))
 
 
 def _has_permission(doc, ptype, user, doctype: str) -> bool | None:
+	# True, not None: Frappe reads any falsy answer from a has_permission hook
+	# as a denial, so standing aside means saying yes and leaving the decision
+	# to the role permissions and the other apps' hooks.
+	if org_hierarchy_skipped(doctype):
+		return True
+
 	if not user:
 		user = frappe.session.user
 
